@@ -190,7 +190,7 @@ To process candidate badges for the Linux Foundation / Credly desk:
 | `POST /api/progress/sync` | Required | Replaces full progress set for cross-device synchronization. |
 | `GET /api/certification/status` | Required | Returns `{ claimed: boolean, firstName, lastName, examScore, status }`. |
 | `POST /api/certification/claim` | Required | Verifies ≥80% curriculum completion (≥32/40) and saves candidate badge claim. |
-| `GET /api/admin/badge-claims` | Admin/Auth | Exports candidate list for Linux Foundation (JSON or `?format=csv`). |
+| `GET /api/admin/badge-claims` | Admin only (`?secret=<ADMIN_SECRET>`) | Exports candidate list for Linux Foundation (JSON or `?format=csv`). |
 
 ### 6.4 Environment Variables Reference
 

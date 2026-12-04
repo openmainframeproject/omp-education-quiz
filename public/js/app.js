@@ -614,7 +614,7 @@ function gradeQuiz(form, questions, resultEl, submitBtn, retakeBtn, pageUrl) {
     : `<span class="quiz-score">${correctCount}/${total} correct (${score}%)</span>`;
   submitBtn.style.display = 'none';
   retakeBtn.style.display = '';
-  if (pageUrl) markQuizCompleted(pageUrl);
+  if (pageUrl && allCorrect) markQuizCompleted(pageUrl);
 }
 
 function retakeQuiz(form, questions, resultEl, submitBtn, retakeBtn) {
@@ -871,8 +871,7 @@ function showSkeleton(container) {
 /* ── Edit Link ── */
 function getEditUrl(pageUrl) {
   const relativePath = pageUrl
-    .replace('https://open-mainframe-project.gitbook.io/mainframe-open-education-project/', '')
-    .replace(/\.md$/, '.md');
+    .replace('https://open-mainframe-project.gitbook.io/mainframe-open-education-project/', '');
   return `${GITHUB_BASE}/${relativePath}`;
 }
 

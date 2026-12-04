@@ -27,7 +27,7 @@ function createPgPool(sslValue) {
   const p = new Pool({
     connectionString: DATABASE_URL,
     ssl: sslValue,
-    max: parseInt(process.env.PG_MAX_CONNECTIONS || '20', 10),
+    max: config.pgMaxConnections,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 10000,
   });
@@ -44,36 +44,48 @@ function createPgPool(sslValue) {
  * Everything that needs the pool MUST go through this, so no consumer can
  * ever hold a stale pool reference.
  */
+async function connectPgPool() {
+  const pgSsl = resolvePgSsl(DATABASE_URL);
+  let hostname = '';
+  try { hostname = new URL(DATABASE_URL).hostname; } catch (e) {}
+  const isLoopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(hostname);
+
+  let candidateSsl =
+    pgSsl === 'auto'
+      ? isLoopback ? false : { rejectUnauthorized: false }
+      : pgSsl;
+
+  let candidate = createPgPool(candidateSsl);
+  try {
+    await candidate.query('SELECT 1');
+  } catch (err) {
+    if (candidateSsl && /ssl/i.test(String(err && err.message))) {
+      console.warn(`[db:pg] Server refused SSL (${String(err.message).trim()}); reconnecting without SSL...`);
+      candidate.end().catch(() => {});
+      candidate = createPgPool(false);
+      try {
+        await candidate.query('SELECT 1');
+      } catch (retryErr) {
+        candidate.end().catch(() => {});
+        throw retryErr;
+      }
+    } else {
+      candidate.end().catch(() => {});
+      throw err;
+    }
+  }
+  pool = candidate;
+  return pool;
+}
+
 function ensurePgPool() {
   if (pgPoolReady) return pgPoolReady;
-  pgPoolReady = (async () => {
-    const pgSsl = resolvePgSsl(DATABASE_URL);
-    let hostname = '';
-    try { hostname = new URL(DATABASE_URL).hostname; } catch (e) {}
-    const isLoopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(hostname);
-
-    let candidateSsl =
-      pgSsl === 'auto'
-        ? isLoopback ? false : { rejectUnauthorized: false }
-        : pgSsl;
-
-    let candidate = createPgPool(candidateSsl);
-    try {
-      await candidate.query('SELECT 1');
-    } catch (err) {
-      if (candidateSsl && /ssl/i.test(String(err && err.message))) {
-        console.warn(`[db:pg] Server refused SSL (${String(err.message).trim()}); reconnecting without SSL...`);
-        const refused = candidate;
-        candidate = createPgPool(false);
-        refused.end().catch(() => {});
-        await candidate.query('SELECT 1');
-      } else {
-        throw err;
-      }
-    }
-    pool = candidate;
-    return pool;
-  })();
+  // Clear the memoized promise on failure so a later call can retry instead of
+  // being permanently stuck on a rejected promise.
+  pgPoolReady = connectPgPool().catch((err) => {
+    pgPoolReady = null;
+    throw err;
+  });
   return pgPoolReady;
 }
 
@@ -86,6 +98,8 @@ if (!isPostgres) {
     url: localDbUrl,
     authToken: TURSO_TOKEN || undefined,
   });
+  // SQLite does not enforce foreign keys unless explicitly enabled.
+  libsqlClient.execute('PRAGMA foreign_keys = ON').catch(() => {});
 }
 
 /**
@@ -240,7 +254,7 @@ async function initSchema() {
 
     await libsqlClient.execute(`
       CREATE TABLE IF NOT EXISTS progress (
-        user_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         page_url TEXT NOT NULL,
         completed_at TEXT DEFAULT (datetime('now')),
         PRIMARY KEY (user_id, page_url)
@@ -248,7 +262,7 @@ async function initSchema() {
     `);
     await libsqlClient.execute(`
       CREATE TABLE IF NOT EXISTS badges (
-        user_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         credly_badge_id TEXT,
         badge_template_id TEXT NOT NULL,
         issued_at TEXT DEFAULT (datetime('now')),
@@ -258,7 +272,7 @@ async function initSchema() {
     await libsqlClient.execute(`
       CREATE TABLE IF NOT EXISTS badge_claims (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        user_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         first_name TEXT NOT NULL,
         last_name TEXT NOT NULL,
         email TEXT NOT NULL,
@@ -268,6 +282,14 @@ async function initSchema() {
         UNIQUE(user_id)
       )
     `);
+    await libsqlClient.execute(`
+      CREATE TABLE IF NOT EXISTS session (
+        sid TEXT PRIMARY KEY,
+        sess TEXT NOT NULL,
+        expire INTEGER NOT NULL
+      )
+    `);
+    await libsqlClient.execute(`CREATE INDEX IF NOT EXISTS idx_session_expire ON session (expire)`);
     console.log('[db] SQLite/libSQL schema initialized.');
   }
 }

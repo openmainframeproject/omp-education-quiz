@@ -188,10 +188,12 @@ Mainframe_Open_Education/
 | `GET /api/auth/me` | `{ user: { id, email } }` when a session exists, else `{ user: null }`. |
 | `GET /api/progress` | *(auth)* Returns `{ pages: [...] }` — the user's completed page URLs. |
 | `POST /api/progress` | *(auth)* Body `{ pageUrl }` → `INSERT OR IGNORE` one completion. |
-| `POST /api/progress/sync` | *(auth)* Body `{ pages: [...] }` → replaces the user's full progress set (delete + re-insert). Used for merge-on-login. |
+| `POST /api/progress/sync` | *(auth)* Body `{ pages: [...] }` → additively merges valid GitBook URLs (never deletes existing progress). Used for merge-on-login. |
 | `GET /api/certification/status` | *(auth)* Returns `{ claimed: boolean, firstName, lastName, email, examScore, status, claimedAt }` for the authenticated user. |
-| `POST /api/certification/claim` (alias `/api/certification/issue`) | *(auth)* Body `{ firstName, lastName, score }` → server-side verifies ≥80% progress (≥32/40), records candidate details in `badge_claims` table, updates `users` name, and returns claim confirmation. |
-| `GET /api/admin/badge-claims` | *(admin / auth)* Query `?secret=...` (or auth session), optional `?format=csv` → returns all badge candidates (Name, Email, Score, Date, Status) as JSON or downloadable CSV to email to the Linux Foundation. |
+| `POST /api/certification/exam/start` | *(auth)* Verifies ≥80% of real quizzes are complete, then returns a server-generated 20-question exam (without answer keys) and an `examId`. |
+| `POST /api/certification/exam/submit` | *(auth)* Body `{ examId, answers }` → grades the exam server-side and returns `{ correct, total, score, passed, details }`. |
+| `POST /api/certification/claim` (alias `/api/certification/issue`) | *(auth)* Body `{ firstName, lastName, examId }` → requires a server-graded passing exam plus ≥80% progress, records candidate details in `badge_claims`, and returns claim confirmation. The score is never accepted from the client. |
+| `GET /api/admin/badge-claims` | *(admin only)* Query `?secret=<ADMIN_SECRET>` (or `X-Admin-Secret` header), optional `?format=csv` → returns all badge candidates (Name, Email, Score, Date, Status) as JSON or downloadable CSV to email to the Linux Foundation. A logged-in session alone is not sufficient. |
 
 ### 4.4 Linux Foundation Credly Badge Claims & Admin Export
 

@@ -377,7 +377,7 @@
       <p class="auth-sub">Your quiz progress will follow your account on any device.</p>
       <form>
         <label>Email<input type="email" name="email" autocomplete="email" placeholder="you@example.com" required></label>
-        <label>Password<input type="password" name="password" autocomplete="new-password" placeholder="At least 6 characters" required minlength="6"></label>
+        <label>Password<input type="password" name="password" autocomplete="new-password" placeholder="At least 8 characters" required minlength="8"></label>
         <p class="auth-error"></p>
         <button type="submit" class="auth-submit">Create Account</button>
       </form>
@@ -389,7 +389,6 @@
 <script src="js/auth.js"></script>
 <script>
 const COMPLETED_KEY = 'moe_completed_quizzes';
-const EXAM_QUESTION_COUNT = 20;
 const PASS_SCORE = 80;                  // percent required to earn the badge
 const REQUIRED_PROGRESS_PCT = 80;       // percent of quizzes that must be complete
 
@@ -399,14 +398,6 @@ function getCompletedQuizzes() {
   } catch { return []; }
 }
 
-function shuffle(arr) {
-  for (let i = arr.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [arr[i], arr[j]] = [arr[j], arr[i]];
-  }
-  return arr;
-}
-
 function escapeHtml(t) {
   const d = document.createElement('div');
   d.textContent = t;
@@ -414,10 +405,9 @@ function escapeHtml(t) {
 }
 
 let allQuizUrls = [];
-let allQuestions = [];
-let currentQuestions = [];
 let quizzesData = null;
 let urlToTitle = {};
+let currentExam = null;
 
 async function loadQuizzes() {
   try {
@@ -425,13 +415,6 @@ async function loadQuizzes() {
     if (res.ok) {
       quizzesData = await res.json();
       allQuizUrls = Object.keys(quizzesData);
-      for (const url of allQuizUrls) {
-        if (quizzesData[url] && quizzesData[url].questions) {
-          for (const q of quizzesData[url].questions) {
-            allQuestions.push({ ...q, sourceUrl: url });
-          }
-        }
-      }
     }
   } catch (e) {
     console.error('Failed to load quizzes:', e);
@@ -462,9 +445,9 @@ function getPageTitle(url) {
   return urlToTitle[url] || url.split('/').pop().replace(/\.md$/, '').replace(/-/g, ' ');
 }
 
-function pickRandomQuestions(count) {
-  const shuffled = shuffle([...allQuestions]);
-  return shuffled.slice(0, count);
+function completedQuizUrls() {
+  const completed = getCompletedQuizzes();
+  return allQuizUrls.filter((url) => completed.includes(url));
 }
 
 async function init() {
@@ -475,13 +458,12 @@ async function init() {
   if (window.MOE_AUTH) {
     try { await MOE_AUTH.init(); } catch (e) {}
     MOE_AUTH.renderAccountButton('auth-container');
-    await MOE_AUTH.mergeProgress();
+    try { await MOE_AUTH.mergeProgress(); } catch (e) {}
   }
 
-  const completed = getCompletedQuizzes();
-
+  const area = document.getElementById('quiz-check-area');
   if (!quizzesData || allQuizUrls.length === 0) {
-    document.getElementById('quiz-check-area').innerHTML = `
+    area.innerHTML = `
       <div class="blocker">
         <h2>Unable to Load Quiz Data</h2>
         <p>Failed to load quiz data. Please ensure the server is running and try again.</p>
@@ -491,6 +473,7 @@ async function init() {
     return;
   }
 
+  const completed = completedQuizUrls();
   const pct = Math.round((completed.length / allQuizUrls.length) * 100);
 
   if (pct < REQUIRED_PROGRESS_PCT) {
@@ -499,7 +482,12 @@ async function init() {
     return;
   }
 
-  showExamReady();
+  if (!window.MOE_AUTH || !MOE_AUTH.isLoggedIn()) {
+    showLoginToStart();
+    return;
+  }
+
+  await startExam();
 }
 
 function showBlocker(completedCount, totalCount, pct, missedUrls) {
@@ -526,6 +514,35 @@ function showBlocker(completedCount, totalCount, pct, missedUrls) {
       ${listHtml}
     </div>
   `;
+  document.getElementById('exam-area').style.display = 'none';
+}
+
+function showLoginToStart() {
+  const area = document.getElementById('quiz-check-area');
+  area.innerHTML = `
+    <div class="blocker">
+      <h2>Log In to Take the Exam</h2>
+      <p>You are eligible for the badge exam. Log in or create a free account so your exam can be graded and recorded securely.</p>
+      <button type="button" class="btn-primary" id="btn-login-exam" style="padding:12px 28px;font-size:15px">Log In / Sign Up</button>
+    </div>
+  `;
+  document.getElementById('exam-area').style.display = 'none';
+  const btn = document.getElementById('btn-login-exam');
+  if (btn) btn.addEventListener('click', () => {
+    if (window.MOE_AUTH && window.MOE_AUTH.openModal) window.MOE_AUTH.openModal('login');
+  });
+}
+
+function showExamStartError(message) {
+  const area = document.getElementById('quiz-check-area');
+  area.innerHTML = `
+    <div class="blocker">
+      <h2>Unable to Start Exam</h2>
+      <p>${escapeHtml(message || 'Please try again in a moment.')}</p>
+      <a href="/" class="btn-back">&#8592; Continue Learning</a>
+    </div>
+  `;
+  document.getElementById('exam-area').style.display = 'none';
 }
 
 function showExamReady() {
@@ -535,24 +552,44 @@ function showExamReady() {
     </div>
   `;
   document.getElementById('exam-area').style.display = '';
-  renderQuestions();
+}
+
+async function startExam() {
+  const area = document.getElementById('quiz-check-area');
+  area.innerHTML = `<div class="blocker"><p>Preparing your exam&hellip;</p></div>`;
+  document.getElementById('exam-area').style.display = 'none';
+  try {
+    const res = await fetch('/api/certification/exam/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) { showLoginToStart(); return; }
+    if (!res.ok) { showExamStartError(data.error); return; }
+    currentExam = { examId: data.examId, questions: data.questions || [] };
+    showExamReady();
+    renderQuestions();
+  } catch (err) {
+    showExamStartError('Network error starting the exam.');
+  }
 }
 
 function renderQuestions() {
   const container = document.getElementById('questions-container');
-  currentQuestions = pickRandomQuestions(EXAM_QUESTION_COUNT);
-  container.innerHTML = currentQuestions.map((q, idx) => {
+  if (!currentExam) return;
+  container.innerHTML = currentExam.questions.map((q, idx) => {
     const isMulti = q.type === 'multi';
     const inputType = isMulti ? 'checkbox' : 'radio';
-    const uid = idx + '_' + (q.sourceUrl || '').replace(/[^a-zA-Z0-9]/g, '_');
-    const optionsHtml = q.options.map((opt, i) => `
+    const name = isMulti ? `q_${idx}_opt_${idx}` : `q_${idx}`;
+    const optionsHtml = (q.options || []).map((opt, i) => `
       <label class="q-option">
-        <input type="${inputType}" name="${isMulti ? uid + '_' + i : uid}" value="${i}" data-index="${i}">
+        <input type="${inputType}" name="${isMulti ? name + '_' + i : name}" value="${i}" data-index="${i}">
         <span class="opt-text">${escapeHtml(opt)}</span>
       </label>
     `).join('');
     return `
-      <div class="cert-question" data-qi="${idx}">
+      <div class="cert-question" data-ref="${escapeHtml(q.ref)}">
         <div class="q-prompt">${escapeHtml(q.prompt)}</div>
         <div class="q-options">${optionsHtml}</div>
       </div>
@@ -561,56 +598,92 @@ function renderQuestions() {
   document.getElementById('cert-result').className = 'cert-result';
   document.getElementById('cert-result').innerHTML = '';
   document.getElementById('cert-submit').style.display = '';
+  document.getElementById('cert-submit').disabled = false;
+  document.getElementById('cert-submit').textContent = 'Submit Answers';
   document.getElementById('cert-retake').style.display = 'none';
 }
 
-function gradeExam() {
-  let correct = 0;
-  const total = currentQuestions.length;
-  for (let i = 0; i < currentQuestions.length; i++) {
-    const q = currentQuestions[i];
-    const qEl = document.querySelector(`.cert-question[data-qi="${i}"]`);
-    if (!qEl) continue;
-    const inputs = qEl.querySelectorAll('input:checked');
-    const allInputs = qEl.querySelectorAll('input');
-    const selected = Array.from(inputs).map(inp => parseInt(inp.value));
-    const isCorrect = Array.isArray(q.answer)
-      ? selected.length === q.answer.length && q.answer.every(a => selected.includes(a))
-      : selected.length === 1 && selected[0] === q.answer;
-    if (isCorrect) correct++;
-    qEl.classList.add(isCorrect ? 'correct' : 'incorrect');
-    for (const inp of allInputs) {
-      inp.disabled = true;
-      const idx = parseInt(inp.value);
-      const isCorrectAnswer = Array.isArray(q.answer) ? q.answer.includes(idx) : q.answer === idx;
-      const label = inp.closest('.q-option');
-      if (isCorrectAnswer) label.classList.add('correct-opt');
-      else if (inp.checked && !isCorrectAnswer) label.classList.add('incorrect-opt');
-    }
-  }
-  const score = Math.round((correct / total) * 100);
-  const passed = correct >= Math.ceil((PASS_SCORE / 100) * total);
-  const resultEl = document.getElementById('cert-result');
-  resultEl.className = 'cert-result visible ' + (passed ? 'pass' : 'fail');
+function collectAnswers() {
+  const answers = {};
+  document.querySelectorAll('.cert-question').forEach((qEl) => {
+    const ref = qEl.dataset.ref;
+    const selected = Array.from(qEl.querySelectorAll('input:checked')).map(i => parseInt(i.value, 10));
+    answers[ref] = selected;
+  });
+  return answers;
+}
 
-  if (passed) {
-    handleExamPassed(correct, total, score);
+async function gradeExam() {
+  if (!currentExam) return;
+  const submitBtn = document.getElementById('cert-submit');
+  submitBtn.disabled = true;
+  submitBtn.textContent = 'Grading...';
+
+  let result;
+  try {
+    const res = await fetch('/api/certification/exam/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ examId: currentExam.examId, answers: collectAnswers() }),
+    });
+    result = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(result.error || 'Failed to grade the exam.');
+  } catch (err) {
+    submitBtn.disabled = false;
+    submitBtn.textContent = 'Submit Answers';
+    const resultEl = document.getElementById('cert-result');
+    resultEl.className = 'cert-result visible fail';
+    resultEl.innerHTML = `<div class="result-note">${escapeHtml(err.message || 'Failed to grade the exam.')}</div>`;
+    return;
+  }
+
+  const details = Array.isArray(result.details) ? result.details : [];
+  const detailByRef = {};
+  for (const d of details) detailByRef[d.ref] = d;
+
+  document.querySelectorAll('.cert-question').forEach((qEl) => {
+    const detail = detailByRef[qEl.dataset.ref];
+    const inputs = qEl.querySelectorAll('input');
+    for (const inp of inputs) {
+      inp.disabled = true;
+      if (!detail) continue;
+      const idx = parseInt(inp.value, 10);
+      const isCorrectAnswer = Array.isArray(detail.answer) ? detail.answer.includes(idx) : detail.answer === idx;
+      if (isCorrectAnswer) inp.closest('.q-option').classList.add('correct-opt');
+      else if (inp.checked) inp.closest('.q-option').classList.add('incorrect-opt');
+    }
+    if (detail) qEl.classList.add(detail.correct ? 'correct' : 'incorrect');
+  });
+
+  submitBtn.style.display = 'none';
+  document.getElementById('cert-retake').style.display = result.passed ? 'none' : '';
+
+  if (result.passed) {
+    window._lastExamPass = {
+      correct: result.correct,
+      total: result.total,
+      score: result.score,
+      examId: currentExam.examId,
+    };
+    handleExamPassed(result.correct, result.total, result.score, currentExam.examId);
   } else {
+    const passedNeeded = Math.ceil((PASS_SCORE / 100) * result.total);
+    const resultEl = document.getElementById('cert-result');
+    resultEl.className = 'cert-result visible fail';
     resultEl.innerHTML = `
-      <div class="result-score result-fail">${correct}/${total} (${score}%)</div>
-      <div class="result-label">You need at least ${PASS_SCORE}% (${Math.ceil((PASS_SCORE / 100) * total)}/${total}) to earn your badge.</div>
+      <div class="result-score result-fail">${result.correct}/${result.total} (${result.score}%)</div>
+      <div class="result-label">You need at least ${PASS_SCORE}% (${passedNeeded}/${result.total}) to earn your badge.</div>
       <div class="result-note">Review the material and retake the exam when you are ready.</div>
     `;
   }
-  document.getElementById('cert-submit').style.display = 'none';
-  document.getElementById('cert-retake').style.display = passed ? 'none' : '';
 }
 
-async function handleExamPassed(correct, total, score) {
-  window._lastExamPass = { correct, total, score };
+async function handleExamPassed(correct, total, score, examId) {
+  window._lastExamPass = { correct, total, score, examId };
   const resultEl = document.getElementById('cert-result');
 
   if (!window.MOE_AUTH || !window.MOE_AUTH.isLoggedIn()) {
+    resultEl.className = 'cert-result visible pass';
     resultEl.innerHTML = `
       <div class="result-score result-pass">${correct}/${total} (${score}%)</div>
       <div class="result-label">🎉 Congratulations! You passed the MOE Practitioner Exam.</div>
@@ -644,15 +717,16 @@ async function handleExamPassed(correct, total, score) {
     }
   } catch (e) {}
 
-  renderBadgeClaimForm(correct, total, score);
+  renderBadgeClaimForm(correct, total, score, examId);
 }
 
-function renderBadgeClaimForm(correct, total, score) {
+function renderBadgeClaimForm(correct, total, score, examId) {
   const resultEl = document.getElementById('cert-result');
   const user = (window.MOE_AUTH && window.MOE_AUTH.user) || {};
   const initialFirst = escapeHtml(user.firstName || '');
   const initialLast = escapeHtml(user.lastName || '');
   const userEmail = escapeHtml(user.email || '');
+  resultEl.className = 'cert-result visible pass';
 
   resultEl.innerHTML = `
     <div class="result-score result-pass">${correct}/${total} (${score}%)</div>
@@ -709,7 +783,7 @@ function renderBadgeClaimForm(correct, total, score) {
       const res = await fetch('/api/certification/claim', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ firstName, lastName, score }),
+        body: JSON.stringify({ firstName, lastName, examId }),
       });
       const data = await res.json();
 
@@ -732,6 +806,7 @@ function renderBadgeClaimed(claim, correct = 20, total = 20, score = 100) {
   const dateStr = claim.claimedAt ? new Date(claim.claimedAt).toLocaleDateString() : 'Today';
   const fullName = `${escapeHtml(claim.firstName)} ${escapeHtml(claim.lastName)}`;
   const email = escapeHtml(claim.email || (window.MOE_AUTH && window.MOE_AUTH.user && window.MOE_AUTH.user.email) || '');
+  resultEl.className = 'cert-result visible pass';
 
   resultEl.innerHTML = `
     <div class="result-score result-pass">${correct}/${total} (${score}%)</div>
@@ -757,14 +832,17 @@ function renderBadgeClaimed(claim, correct = 20, total = 20, score = 100) {
 
 function retakeExam() {
   window._lastExamPass = null;
-  renderQuestions();
+  currentExam = null;
+  startExam();
 }
 
 // React to login/logout state changes in real time
 window.addEventListener('moe:auth-changed', () => {
   if (window._lastExamPass) {
-    handleExamPassed(window._lastExamPass.correct, window._lastExamPass.total, window._lastExamPass.score);
+    handleExamPassed(window._lastExamPass.correct, window._lastExamPass.total, window._lastExamPass.score, window._lastExamPass.examId);
+    return;
   }
+  init();
 });
 
 function applyDarkMode() {
@@ -785,6 +863,7 @@ document.getElementById('cert-retake').addEventListener('click', retakeExam);
 
 applyDarkMode();
 init();
+
 </script>
 </body>
 </html>

@@ -47,6 +47,7 @@ const config = {
   databaseUrl: process.env.DATABASE_URL || process.env.POSTGRES_URL || '',
   tursoDatabaseUrl: process.env.TURSO_DATABASE_URL || '',
   tursoAuthToken: process.env.TURSO_AUTH_TOKEN || '',
+  pgMaxConnections: parsePositiveInt(process.env.PG_MAX_CONNECTIONS, 20),
 
   sessionSecret: process.env.SESSION_SECRET || INSECURE_DEFAULT_SECRET,
   adminSecret: process.env.ADMIN_SECRET || process.env.SESSION_SECRET || INSECURE_DEFAULT_SECRET,

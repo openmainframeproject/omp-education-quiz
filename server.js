@@ -1,25 +1,53 @@
 const express = require('express');
 const fs = require('fs');
+const crypto = require('crypto');
 const path = require('path');
 const { marked } = require('marked');
 const session = require('express-session');
 const bcrypt = require('bcryptjs');
 const { createClient } = require('@libsql/client');
-const { parseSitemap } = require('./sitemap-parser');
 const { getSitemap, startSitemapRefreshLoop, stopSitemapRefreshLoop } = require('./sitemap-cache');
-const { issueBadge, CREDLY_BADGE_TEMPLATE_ID } = require('./credly-badges');
+const { sanitizeContentHtml, sanitizeFullPageHtml } = require('./html-sanitizer');
 const { config, productionConfigProblems } = require('./config');
 
 const app = express();
 const PORT = config.port;
 
+app.disable('x-powered-by');
 app.use(express.json());
 // TRUST_PROXY-aware setting so secure cookies work behind any platform's HTTPS proxy
 app.set('trust proxy', config.trustProxy);
+
+/* ── Security headers ───────────────────────────────────────────────────── */
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader(
+    'Content-Security-Policy',
+    [
+      "default-src 'self'",
+      "script-src 'self' 'unsafe-inline'",
+      "style-src 'self' 'unsafe-inline'",
+      "img-src 'self' data: https:",
+      "media-src 'self' https:",
+      "font-src 'self' data:",
+      "connect-src 'self'",
+      "frame-src https://www.youtube.com https://youtube.com https://player.vimeo.com",
+      "object-src 'none'",
+      "base-uri 'self'",
+      "form-action 'self'",
+    ].join('; ')
+  );
+  next();
+});
+
 app.use(express.static('public'));
 app.use('/logo', express.static(path.join(__dirname, 'logo')));
 
 const GITBOOK_BASE = config.gitbookBase;
+const GITBOOK_HOST = new URL(GITBOOK_BASE).hostname;
 const FETCH_TIMEOUT = config.fetchTimeoutMs;
 
 /* ── Account system (email + password) ═══════════════════════════════════ */
@@ -55,6 +83,11 @@ if (db.isPostgres && db.pool !== undefined) {
   } catch (e) {
     console.warn('[session] pgSession store warning:', e.message);
   }
+} else {
+  // Persistent session store for SQLite/libSQL deployments so sessions survive
+  // restarts (avoids express-session's in-memory MemoryStore).
+  const LibsqlSessionStore = require('./session-store');
+  sessionConfig.store = new LibsqlSessionStore();
 }
 
 app.use(session(sessionConfig));
@@ -88,31 +121,118 @@ function sanitizeEmail(email) {
 }
 
 function validateCredentials(email, password) {
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return 'Enter a valid email address.';
-  if (!password || String(password).length < 6) return 'Password must be at least 6 characters.';
+  if (!email || email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return 'Enter a valid email address.';
+  }
+  const pw = String(password || '');
+  if (pw.length < 8) return 'Password must be at least 8 characters.';
+  // bcrypt only hashes the first 72 bytes; reject longer input instead of
+  // silently truncating it.
+  if (Buffer.byteLength(pw, 'utf8') > 72) return 'Password must be 72 bytes or fewer.';
   return null;
 }
 
 // Minimal in-memory rate limiter for auth endpoints (brute-force guard).
+const AUTH_WINDOW_MS = 15 * 60 * 1000;
+const AUTH_MAX_PER_KEY = 10;
+const AUTH_MAX_PER_IP = 50;
 const authAttempts = new Map();
-function rateLimitAuth(key) {
+
+function bumpAuthAttempt(key) {
   const now = Date.now();
-  const rec = authAttempts.get(key) || { count: 0, reset: now + 15 * 60 * 1000 };
-  if (now > rec.reset) { rec.count = 0; rec.reset = now + 15 * 60 * 1000; }
+  const rec = authAttempts.get(key) || { count: 0, reset: now + AUTH_WINDOW_MS };
+  if (now > rec.reset) { rec.count = 0; rec.reset = now + AUTH_WINDOW_MS; }
   rec.count += 1;
   authAttempts.set(key, rec);
-  if (rec.count > 10) return 'Too many attempts. Please try again later.';
+  return rec.count;
+}
+
+function rateLimitAuth(key, ip) {
+  const ipCount = bumpAuthAttempt(`ip:${ip || 'unknown'}`);
+  const keyCount = bumpAuthAttempt(key);
+  if (keyCount > AUTH_MAX_PER_KEY || ipCount > AUTH_MAX_PER_IP) {
+    return 'Too many attempts. Please try again later.';
+  }
   return null;
 }
+
+// Periodically drop expired counters so the map cannot grow without bound.
+const authAttemptsCleanup = setInterval(() => {
+  const now = Date.now();
+  for (const [key, rec] of authAttempts) {
+    if (now > rec.reset) authAttempts.delete(key);
+  }
+}, 10 * 60 * 1000);
+if (authAttemptsCleanup.unref) authAttemptsCleanup.unref();
 
 function requireAuth(req, res, next) {
   if (req.session && req.session.userId) return next();
   res.status(401).json({ error: 'Not authenticated' });
 }
 
+/* ── Upstream (GitBook) request safety ═══════════════════════════════════ */
+
+function isAllowedUpstreamUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl));
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    // Only GitBook-owned hosts may be fetched server-side (prevents SSRF to
+    // loopback, private networks, cloud metadata endpoints, etc.).
+    return host === 'gitbook.io' || host.endsWith('.gitbook.io');
+  } catch (e) {
+    return false;
+  }
+}
+
+/**
+ * fetch() wrapper that enforces the upstream host allowlist, follows redirects
+ * manually (validating every hop), and always applies a timeout.
+ */
+async function safeFetch(url, options = {}, redirects = 0) {
+  if (!isAllowedUpstreamUrl(url)) throw new Error('Blocked upstream URL');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), options.timeoutMs || FETCH_TIMEOUT);
+  try {
+    const response = await fetch(url, { ...options, redirect: 'manual', signal: controller.signal });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      if (!location) return response;
+      if (redirects >= 3) throw new Error('Too many redirects');
+      const next = new URL(location, url).toString();
+      if (!isAllowedUpstreamUrl(next)) throw new Error('Blocked redirect to disallowed host');
+      return await safeFetch(next, options, redirects + 1);
+    }
+    return response;
+  } catch (err) {
+    if (err.name === 'AbortError') throw new Error('Request timed out');
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function isAllowedContentUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl));
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === GITBOOK_HOST || host.endsWith('.gitbook.io');
+  } catch (e) {
+    return false;
+  }
+}
+
+function cleanPageUrl(rawUrl) {
+  const url = String(rawUrl || '').trim().replace(/[:]+$/, '');
+  if (!url || url.length > 2048) return null;
+  return isAllowedContentUrl(url) ? url : null;
+}
+
 async function insertProgressBatch(userId, pages) {
   for (const pageUrl of pages) {
-    const cleanUrl = (pageUrl || '').toString().trim().replace(/[:]+$/, '');
+    const cleanUrl = cleanPageUrl(pageUrl);
     if (!cleanUrl) continue;
     await db.execute({
       sql: 'INSERT INTO progress (user_id, page_url) VALUES (?, ?) ON CONFLICT (user_id, page_url) DO NOTHING',
@@ -131,7 +251,7 @@ app.post('/api/auth/register', async (req, res) => {
   try {
     const email = sanitizeEmail(req.body.email);
     const password = req.body.password;
-    const limit = rateLimitAuth(`reg:${email}:${req.ip}`);
+    const limit = rateLimitAuth(`reg:${email}`, req.ip);
     if (limit) return res.status(429).json({ error: limit });
 
     const invalid = validateCredentials(email, password);
@@ -142,7 +262,9 @@ app.post('/api/auth/register', async (req, res) => {
       args: [email],
     });
     if (existing.rows.length > 0) {
-      return res.status(409).json({ error: 'An account with that email already exists. Try logging in.' });
+      // Do not confirm whether the address is registered (avoids account
+      // enumeration); the message works for both new and existing users.
+      return res.status(409).json({ error: 'Registration could not be completed. If you already have an account, please log in.' });
     }
 
     const passwordHash = await bcrypt.hash(password, 12);
@@ -156,7 +278,7 @@ app.post('/api/auth/register', async (req, res) => {
     res.json({ user: { id: userId, email } });
   } catch (err) {
     console.error('Register error:', err);
-    res.status(500).json({ error: 'Registration failed', detail: err.message });
+    res.status(500).json({ error: 'Registration failed' });
   }
 });
 
@@ -164,7 +286,7 @@ app.post('/api/auth/login', async (req, res) => {
   try {
     const email = sanitizeEmail(req.body.email);
     const password = req.body.password;
-    const limit = rateLimitAuth(`login:${email}:${req.ip}`);
+    const limit = rateLimitAuth(`login:${email}`, req.ip);
     if (limit) return res.status(429).json({ error: limit });
 
     if (!email || !password) return res.status(400).json({ error: 'Email and password are required.' });
@@ -182,7 +304,7 @@ app.post('/api/auth/login', async (req, res) => {
     res.json({ user: { id: row.id, email: row.email } });
   } catch (err) {
     console.error('Login error:', err);
-    res.status(500).json({ error: 'Login failed', detail: err.message });
+    res.status(500).json({ error: 'Login failed' });
   }
 });
 
@@ -230,58 +352,57 @@ app.get('/api/progress', requireAuth, async (req, res) => {
     });
     res.json({ pages: out.rows.map(r => r.page_url) });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to load progress', detail: err.message });
+    console.error('[progress] load failed:', err.message);
+    res.status(500).json({ error: 'Failed to load progress' });
   }
 });
 
 app.post('/api/progress', requireAuth, async (req, res) => {
   try {
-    const pageUrl = req.body && req.body.pageUrl ? String(req.body.pageUrl).trim().replace(/[:]+$/, '') : null;
-    if (!pageUrl) return res.status(400).json({ error: 'pageUrl is required' });
+    const pageUrl = cleanPageUrl(req.body && req.body.pageUrl);
+    if (!pageUrl) return res.status(400).json({ error: 'A valid pageUrl is required' });
     await db.execute({
       sql: 'INSERT INTO progress (user_id, page_url) VALUES (?, ?) ON CONFLICT (user_id, page_url) DO NOTHING',
       args: [req.session.userId, pageUrl],
     });
     res.json({ ok: true });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to save progress', detail: err.message });
+    console.error('[progress] save failed:', err.message);
+    res.status(500).json({ error: 'Failed to save progress' });
   }
 });
 
 app.post('/api/progress/sync', requireAuth, async (req, res) => {
   try {
-    const pages = Array.isArray(req.body && req.body.pages) ? req.body.pages : [];
-    await db.execute({ sql: 'DELETE FROM progress WHERE user_id = ?', args: [req.session.userId] });
+    const rawPages = Array.isArray(req.body && req.body.pages) ? req.body.pages : [];
+    // Cap the batch and drop any URL that is not a real GitBook content page.
+    const pages = [...new Set(rawPages.slice(0, 500).map(cleanPageUrl).filter(Boolean))];
+    // Progress is additive: never delete existing rows, so a partial failure
+    // cannot wipe a learner's history.
     await insertProgressBatch(req.session.userId, pages);
     res.json({ ok: true, count: pages.length });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to sync progress', detail: err.message });
+    console.error('[progress] sync failed:', err.message);
+    res.status(500).json({ error: 'Failed to sync progress' });
   }
 });
 
 async function fetchUrl(url) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
-  try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (compatible; MOE-Viewer/1.0)',
-        'Accept': 'text/html, text/markdown, text/plain, application/json',
-      },
-    });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    return await response.text();
-  } catch (err) {
-    if (err.name === 'AbortError') throw new Error('Request timed out');
-    throw err;
-  } finally {
-    clearTimeout(timeout);
-  }
+  const response = await safeFetch(url, {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (compatible; MOE-Viewer/1.0)',
+      'Accept': 'text/html, text/markdown, text/plain, application/json',
+    },
+  });
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  return await response.text();
 }
 
 function fixImageUrls(text, baseUrl) {
-  const base = baseUrl.replace(/\/[^/]*\.md$/, '').replace(/\/[^/]*$/, '');
+  // Resolve relative URLs against the directory containing the page. Strip the
+  // final path segment exactly once (previous code stripped it twice, which
+  // walked one directory too high).
+  const base = baseUrl.replace(/[?#].*$/, '').replace(/\/[^/]*$/, '');
   const root = GITBOOK_BASE;
 
   return text
@@ -482,13 +603,13 @@ function replaceGitBookFileCards(text) {
     const isVideo = /^MP4|MOV|AVI|MKV|WEBM$/.test(fileType);
     if (isVideo) {
       result.push(text.substring(lastIndex, start));
-      result.push(`<div class="file-video"><video controls preload="metadata" width="100%"><source src="${escapeHtmlAttr(fileUrl)}" type="video/${fileType.toLowerCase()}"></video><div class="file-video-info"><a href="${fileUrl}" class="file-name">${fileName}</a><span class="file-size">${fileSize} — ${fileType}</span><a href="${fileUrl}" class="file-download" download>Download</a></div></div>`);
+      result.push(`<div class="file-video"><video controls preload="metadata" width="100%"><source src="${escapeHtmlAttr(fileUrl)}" type="video/${escapeHtmlAttr(fileType.toLowerCase())}"></video><div class="file-video-info"><a href="${escapeHtmlAttr(fileUrl)}" class="file-name">${escapeHtmlAttr(fileName)}</a><span class="file-size">${escapeHtmlAttr(fileSize)} — ${escapeHtmlAttr(fileType)}</span><a href="${escapeHtmlAttr(fileUrl)}" class="file-download" download>Download</a></div></div>`);
       lastIndex = pos;
       continue;
     }
     const icon = '\uD83D\uDCC4';
     result.push(text.substring(lastIndex, start));
-    result.push(`<div class="file-card"><div class="file-icon">${icon}</div><div class="file-info"><a href="${fileUrl}" class="file-name">${fileName}</a><span class="file-size">${fileSize} — ${fileType}</span></div><a href="${fileUrl}" class="file-download">Download</a></div>`);
+    result.push(`<div class="file-card"><div class="file-icon">${icon}</div><div class="file-info"><a href="${escapeHtmlAttr(fileUrl)}" class="file-name">${escapeHtmlAttr(fileName)}</a><span class="file-size">${escapeHtmlAttr(fileSize)} — ${escapeHtmlAttr(fileType)}</span></div><a href="${escapeHtmlAttr(fileUrl)}" class="file-download">Download</a></div>`);
     lastIndex = pos;
   }
   result.push(text.substring(lastIndex));
@@ -530,14 +651,14 @@ function preprocessGitBookFlavoredMd(raw, pageUrl) {
     const fileName = (label || '').trim() || 'File';
     const isVideo = /\.(mp4|mov|avi|mkv|webm)$/i.test(fileName);
     if (isVideo) {
-      return `<div class="file-video"><video controls preload="metadata" width="100%"><source src="/api/file/${fileId}" type="video/${fileName.split('.').pop().toLowerCase()}"></video><div class="file-video-info"><a href="/api/file/${fileId}" class="file-name">${fileName}</a><a href="/api/file/${fileId}" class="file-download" download>Download</a></div></div>`;
+      return `<div class="file-video"><video controls preload="metadata" width="100%"><source src="/api/file/${escapeHtmlAttr(fileId)}" type="video/${escapeHtmlAttr(fileName.split('.').pop().toLowerCase())}"></video><div class="file-video-info"><a href="/api/file/${escapeHtmlAttr(fileId)}" class="file-name">${escapeHtmlAttr(fileName)}</a><a href="/api/file/${escapeHtmlAttr(fileId)}" class="file-download" download>Download</a></div></div>`;
     }
-    return `<div class="file-card"><div class="file-icon">\uD83D\uDCC4</div><div class="file-info"><a href="/api/file/${fileId}" class="file-name">${fileName}</a></div><a href="/api/file/${fileId}" class="file-download">Download</a></div>`;
+    return `<div class="file-card"><div class="file-icon">\uD83D\uDCC4</div><div class="file-info"><a href="/api/file/${escapeHtmlAttr(fileId)}" class="file-name">${escapeHtmlAttr(fileName)}</a></div><a href="/api/file/${escapeHtmlAttr(fileId)}" class="file-download">Download</a></div>`;
   });
   // Handle self-closing file embeds ({% file src="..." %} with no endfile)
   text = text.replace(/{%\s*file\s+src="([^"]+)"\s*%}(?![\s\S]*?{%\s*endfile\s*%})/g, (match, src) => {
     const fileId = src.replace(/^\/files\//, '');
-    return `<div class="file-card"><div class="file-icon">\uD83D\uDCC4</div><div class="file-info"><a href="/api/file/${fileId}" class="file-name">File</a></div><a href="/api/file/${fileId}" class="file-download">Download</a></div>`;
+    return `<div class="file-card"><div class="file-icon">\uD83D\uDCC4</div><div class="file-info"><a href="/api/file/${escapeHtmlAttr(fileId)}" class="file-name">File</a></div><a href="/api/file/${escapeHtmlAttr(fileId)}" class="file-download">Download</a></div>`;
   });
 
   // Handle stepper ({% stepper %}...{% endstepper %} with {% step %}...{% endstep %})
@@ -744,30 +865,64 @@ function gitBookUrl(mdUrl, rendered) {
   return mdUrl.replace(/\.md$/, '');
 }
 
+const pageCache = new Map();
+const PAGE_CACHE_TTL_MS = 5 * 60 * 1000;
+const PAGE_CACHE_MAX = 150;
+
+function readPageCache(key) {
+  const hit = pageCache.get(key);
+  if (!hit) return null;
+  if (Date.now() > hit.expires) { pageCache.delete(key); return null; }
+  // Refresh recency for simple LRU-ish eviction.
+  pageCache.delete(key);
+  pageCache.set(key, hit);
+  return hit.value;
+}
+
+function writePageCache(key, value) {
+  pageCache.set(key, { value, expires: Date.now() + PAGE_CACHE_TTL_MS });
+  while (pageCache.size > PAGE_CACHE_MAX) {
+    const oldest = pageCache.keys().next().value;
+    pageCache.delete(oldest);
+  }
+}
+
 app.get('/api/page', async (req, res) => {
   let { url, mode } = req.query;
   if (!url) return res.status(400).json({ error: 'Missing url parameter' });
   url = String(url).trim().replace(/[:]+$/, '');
+  if (!isAllowedContentUrl(url)) {
+    return res.status(400).json({ error: 'Only GitBook documentation pages may be requested' });
+  }
+
+  const normalizedMode = mode === 'raw' || mode === 'iframe' ? mode : 'markdown';
+  const cacheKey = `${normalizedMode}:${url}`;
+  const cached = readPageCache(cacheKey);
+  if (cached) return res.json(cached);
 
   try {
     const fetchUrl_ = url.replace(/\.md$/, '');  // strip .md to get full HTML with resolved image URLs
     const rawText = await fetchUrl(fetchUrl_);
 
-    if (mode === 'iframe') {
-      let fixedHtml = fixImageUrls(rawText, fetchUrl_);
-      return res.json({
+    if (normalizedMode === 'iframe') {
+      const fixedHtml = sanitizeContentHtml(fixImageUrls(rawText, fetchUrl_));
+      const payload = {
         content: fixedHtml,
         mode: 'iframe',
         url: fetchUrl_,
-      });
+      };
+      writePageCache(cacheKey, payload);
+      return res.json(payload);
     }
 
-    if (mode === 'raw') {
+    if (normalizedMode === 'raw') {
       let rawMd = extractMarkdownFromHtml(rawText);
       if (!rawMd || rawMd.trim().length < 20) rawMd = rawText;
       rawMd = preprocessGitBookFlavoredMd(rawMd, url);
       rawMd = fixImageUrls(rawMd, url);
-      return res.json({ content: rawMd, mode: 'raw', url });
+      const payload = { content: rawMd, mode: 'raw', url };
+      writePageCache(cacheKey, payload);
+      return res.json(payload);
     }
 
     let markdown = extractMarkdownFromHtml(rawText);
@@ -778,7 +933,8 @@ app.get('/api/page', async (req, res) => {
     markdown = preprocessGitBookFlavoredMd(markdown, url);
     markdown = fixImageUrls(markdown, url);
 
-    const html = marked.parse(markdown, { breaks: true, gfm: true });
+    // `marked` passes raw HTML through; sanitize before it reaches innerHTML.
+    const html = sanitizeContentHtml(marked.parse(markdown, { breaks: true, gfm: true }));
 
     const headingRegex = /<h([234])[^>]*id="([^"]*)"[^>]*>([\s\S]*?)<\/h\1>/gi;
     const headings = [];
@@ -788,14 +944,17 @@ app.get('/api/page', async (req, res) => {
       if (text) headings.push({ level: parseInt(hMatch[1]), id: hMatch[2], text });
     }
 
-    res.json({ content: html, mode: 'markdown', url, headings });
+    const payload = { content: html, mode: 'markdown', url, headings };
+    writePageCache(cacheKey, payload);
+    res.json(payload);
   } catch (err) {
     console.error(`Failed to fetch ${url}:`, err.message);
-    res.status(502).json({ error: `Failed to fetch content: ${err.message}` });
+    res.status(502).json({ error: 'Failed to fetch content' });
   }
 });
 
 const fileUrlCache = new Map();
+const FILE_CACHE_MAX = 500;
 
 app.get('/api/file/:id', async (req, res) => {
   const { id } = req.params;
@@ -807,10 +966,16 @@ app.get('/api/file/:id', async (req, res) => {
     const cached = fileUrlCache.get(id);
     const actualUrl = cached || await resolveFileUrl(pageUrl);
 
-    if (!cached && actualUrl) fileUrlCache.set(id, actualUrl);
+    if (!cached && actualUrl) {
+      fileUrlCache.set(id, actualUrl);
+      while (fileUrlCache.size > FILE_CACHE_MAX) {
+        fileUrlCache.delete(fileUrlCache.keys().next().value);
+      }
+    }
 
     if (actualUrl) {
-      const imgResponse = await fetch(actualUrl);
+      const imgResponse = await safeFetch(actualUrl);
+      if (!imgResponse.ok) throw new Error(`HTTP ${imgResponse.status}`);
       const contentType = imgResponse.headers.get('content-type') || 'application/octet-stream';
       const buffer = await imgResponse.arrayBuffer();
       res.set('Content-Type', contentType);
@@ -826,9 +991,10 @@ app.get('/api/file/:id', async (req, res) => {
 });
 
 async function resolveFileUrl(pageUrl) {
-  const response = await fetch(pageUrl, {
+  const response = await safeFetch(pageUrl, {
     headers: { 'User-Agent': 'Mozilla/5.0 (compatible; MOE-Viewer/1.0)' }
   });
+  if (!response.ok) return null;
   const html = await response.text();
 
   const patterns = [
@@ -843,7 +1009,7 @@ async function resolveFileUrl(pageUrl) {
     if (match) {
       let url = match[1] || match[0];
       url = url.replace(/\\u0026/g, '&').replace(/&amp;/g, '&');
-      return url;
+      if (isAllowedUpstreamUrl(url)) return url;
     }
   }
 
@@ -853,6 +1019,9 @@ async function resolveFileUrl(pageUrl) {
 app.get('/api/proxy', async (req, res) => {
   const { url } = req.query;
   if (!url) return res.status(400).json({ error: 'Missing url parameter' });
+  if (!isAllowedContentUrl(gitBookUrl(String(url), true))) {
+    return res.status(400).json({ error: 'Only GitBook documentation pages may be proxied' });
+  }
 
   try {
     const renderedUrl = gitBookUrl(url, true);
@@ -871,9 +1040,9 @@ app.get('/api/proxy', async (req, res) => {
       return match;
     });
 
-    res.send(html);
+    res.send(sanitizeFullPageHtml(html));
   } catch (err) {
-    res.status(502).json({ error: `Proxy failed: ${err.message}` });
+    res.status(502).json({ error: 'Proxy failed' });
   }
 });
 
@@ -883,7 +1052,7 @@ app.get('/api/llms', async (req, res) => {
     const fixed = fixImageUrls(text, `${GITBOOK_BASE}/mainframe-open-education-project/`);
     res.type('text/plain').send(fixed);
   } catch (err) {
-    res.status(502).json({ error: `Failed to fetch llms.txt: ${err.message}` });
+    res.status(502).json({ error: 'Failed to fetch llms.txt' });
   }
 });
 
@@ -904,18 +1073,116 @@ app.post('/api/sandbox/execute', async (req, res) => {
     if (!response.ok) return res.status(response.status).json(result);
     res.json(result);
   } catch (err) {
-    res.status(500).json({ error: 'sandbox execution failed', detail: err.message });
+    console.error('[sandbox] execution failed:', err.message);
+    res.status(500).json({ error: 'Sandbox execution failed' });
   }
 });
 
+/* ── Certification exam (server-side grading) ═════════════════════════════ */
+
+const EXAM_QUESTION_COUNT = 20;
+const EXAM_PASS_PCT = 80;
+const EXAM_TTL_MS = 2 * 60 * 60 * 1000;
+const activeExams = new Map();
+
+let quizzesCache = null;
+function loadQuizzes() {
+  if (quizzesCache) return quizzesCache;
+  try {
+    quizzesCache = JSON.parse(fs.readFileSync(path.join(__dirname, 'public', 'quizzes.json'), 'utf-8'));
+  } catch (err) {
+    console.error('[exam] failed to load quizzes.json:', err.message);
+    quizzesCache = {};
+  }
+  return quizzesCache;
+}
+
+function getQuizUrlSet() {
+  return new Set(Object.keys(loadQuizzes()));
+}
+
+function flattenQuizQuestions() {
+  const out = [];
+  let quizIndex = 0;
+  for (const [url, quiz] of Object.entries(loadQuizzes())) {
+    const questions = Array.isArray(quiz && quiz.questions) ? quiz.questions : [];
+    questions.forEach((q, qIndex) => {
+      out.push({ ...q, ref: `${quizIndex}:${qIndex}`, sourceUrl: url });
+    });
+    quizIndex += 1;
+  }
+  return out;
+}
+
+function requiredQuizCompletions(total) {
+  return Math.ceil((EXAM_PASS_PCT / 100) * total);
+}
+
+async function getCompletedQuizUrls(userId) {
+  const quizSet = getQuizUrlSet();
+  const result = await db.execute({
+    sql: 'SELECT page_url FROM progress WHERE user_id = ?',
+    args: [userId],
+  });
+  return [...new Set(result.rows.map(r => r.page_url).filter(url => quizSet.has(url)))];
+}
+
+function cleanupExams() {
+  const now = Date.now();
+  for (const [id, exam] of activeExams) {
+    if (now - exam.createdAt > EXAM_TTL_MS) activeExams.delete(id);
+  }
+}
+
+function normalizeAnswerList(value) {
+  const toInt = (v) => parseInt(v, 10);
+  if (Array.isArray(value)) {
+    return [...new Set(value.map(toInt).filter(n => Number.isInteger(n) && n >= 0))].sort((a, b) => a - b);
+  }
+  if (typeof value === 'number' || typeof value === 'string') {
+    const n = toInt(value);
+    return Number.isInteger(n) && n >= 0 ? [n] : [];
+  }
+  return [];
+}
+
+function gradeExamQuestions(questions, answers) {
+  let correct = 0;
+  const details = [];
+  for (const q of questions) {
+    const selected = normalizeAnswerList(answers[q.ref]);
+    const expected = (Array.isArray(q.answer) ? q.answer : [q.answer])
+      .map(n => parseInt(n, 10))
+      .sort((a, b) => a - b);
+    const isCorrect = selected.length === expected.length && selected.every((v, i) => v === expected[i]);
+    if (isCorrect) correct += 1;
+    details.push({ ref: q.ref, correct: isCorrect, answer: expected });
+  }
+  const total = questions.length;
+  const score = total ? Math.round((correct / total) * 100) : 0;
+  return { correct, total, score, passed: score >= EXAM_PASS_PCT, details };
+}
+
+function secretsEqual(a, b) {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(String(a));
+  const bufB = Buffer.from(String(b));
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+async function getClaimForUser(userId) {
+  const result = await db.execute({
+    sql: 'SELECT id, first_name, last_name, email, exam_score, status, claimed_at FROM badge_claims WHERE user_id = ? LIMIT 1',
+    args: [userId],
+  });
+  return result.rows[0] || null;
+}
+
 app.get('/api/certification/status', requireAuth, async (req, res) => {
   try {
-    const existing = await db.execute({
-      sql: 'SELECT id, first_name, last_name, email, exam_score, status, claimed_at FROM badge_claims WHERE user_id = ? LIMIT 1',
-      args: [req.session.userId],
-    });
-    if (existing.rows.length > 0) {
-      const row = existing.rows[0];
+    const row = await getClaimForUser(req.session.userId);
+    if (row) {
       return res.json({
         claimed: true,
         firstName: row.first_name,
@@ -928,20 +1195,147 @@ app.get('/api/certification/status', requireAuth, async (req, res) => {
     }
     res.json({ claimed: false });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to fetch badge status', detail: err.message });
+    console.error('[badge] status failed:', err.message);
+    res.status(500).json({ error: 'Failed to fetch badge status' });
+  }
+});
+
+// Starts a server-graded exam. Questions are returned without answers.
+app.post('/api/certification/exam/start', requireAuth, async (req, res) => {
+  try {
+    cleanupExams();
+
+    const existing = await getClaimForUser(req.session.userId);
+    if (existing) {
+      return res.status(409).json({ error: 'A badge claim has already been recorded for this account.' });
+    }
+
+    const allQuestions = flattenQuizQuestions();
+    if (allQuestions.length === 0) {
+      return res.status(503).json({ error: 'Quiz data is unavailable. Please try again later.' });
+    }
+
+    const quizSet = getQuizUrlSet();
+    const completed = await getCompletedQuizUrls(req.session.userId);
+    const required = requiredQuizCompletions(quizSet.size);
+    if (completed.length < required) {
+      return res.status(403).json({
+        error: `Not eligible — at least ${EXAM_PASS_PCT}% of knowledge checks required (${completed.length}/${quizSet.size} completed, minimum ${required} required).`,
+      });
+    }
+
+    const shuffled = [...allQuestions];
+    for (let i = shuffled.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [shuffled[i], shuffled[j]] = [shuffled[j], shuffled[i]];
+    }
+    const chosen = shuffled.slice(0, Math.min(EXAM_QUESTION_COUNT, shuffled.length));
+
+    const examId = crypto.randomBytes(16).toString('hex');
+    activeExams.set(examId, {
+      userId: req.session.userId,
+      questions: chosen,
+      createdAt: Date.now(),
+      submitted: false,
+      passed: false,
+      score: 0,
+      consumed: false,
+    });
+
+    res.json({
+      examId,
+      total: chosen.length,
+      passScore: EXAM_PASS_PCT,
+      questions: chosen.map(q => ({
+        ref: q.ref,
+        prompt: q.prompt,
+        type: q.type || 'single',
+        options: q.options,
+      })),
+    });
+  } catch (err) {
+    console.error('[exam] start failed:', err.message);
+    res.status(500).json({ error: 'Failed to start the exam' });
+  }
+});
+
+app.post('/api/certification/exam/submit', requireAuth, async (req, res) => {
+  try {
+    const examId = String(req.body && req.body.examId || '');
+    const answers = (req.body && req.body.answers && typeof req.body.answers === 'object') ? req.body.answers : {};
+
+    const exam = activeExams.get(examId);
+    if (!exam || exam.userId !== req.session.userId) {
+      return res.status(404).json({ error: 'Exam not found. Please start a new exam.' });
+    }
+    if (Date.now() - exam.createdAt > EXAM_TTL_MS) {
+      activeExams.delete(examId);
+      return res.status(410).json({ error: 'This exam has expired. Please start a new one.' });
+    }
+    if (exam.submitted) {
+      return res.status(409).json({ error: 'This exam has already been submitted.', ...exam.result });
+    }
+
+    const result = gradeExamQuestions(exam.questions, answers);
+    exam.submitted = true;
+    exam.passed = result.passed;
+    exam.score = result.score;
+    exam.result = result;
+
+    res.json(result);
+  } catch (err) {
+    console.error('[exam] submit failed:', err.message);
+    res.status(500).json({ error: 'Failed to grade the exam' });
   }
 });
 
 app.post(['/api/certification/claim', '/api/certification/issue'], requireAuth, async (req, res) => {
-  const firstName = String(req.body && req.body.firstName || '').trim();
-  const lastName = String(req.body && req.body.lastName || '').trim();
-  const examScore = parseInt(req.body && req.body.score, 10) || 100;
+  const firstName = String(req.body && req.body.firstName || '').trim().slice(0, 100);
+  const lastName = String(req.body && req.body.lastName || '').trim().slice(0, 100);
+  const examId = String(req.body && req.body.examId || '');
 
   if (!firstName || !lastName) {
     return res.status(400).json({ error: 'First name and last name are required to record your badge claim.' });
   }
 
   try {
+    const existing = await getClaimForUser(req.session.userId);
+    if (existing) {
+      return res.json({
+        alreadyClaimed: true,
+        firstName: existing.first_name,
+        lastName: existing.last_name,
+        email: existing.email,
+        examScore: existing.exam_score,
+        status: existing.status,
+        claimedAt: existing.claimed_at,
+      });
+    }
+
+    // The score is never trusted from the client: it must come from an exam
+    // this user started and passed on the server.
+    const exam = activeExams.get(examId);
+    if (!exam || exam.userId !== req.session.userId) {
+      return res.status(403).json({ error: 'Take the badge exam before claiming a badge.' });
+    }
+    if (!exam.submitted || !exam.passed) {
+      return res.status(403).json({ error: 'You must pass the badge exam before claiming a badge.' });
+    }
+    if (exam.consumed) {
+      return res.status(409).json({ error: 'This exam result has already been used for a claim.' });
+    }
+
+    // Recompute eligibility from server-side progress, restricted to real
+    // quiz URLs (fake or non-quiz pages cannot unlock certification).
+    const quizSet = getQuizUrlSet();
+    const completed = await getCompletedQuizUrls(req.session.userId);
+    const required = requiredQuizCompletions(quizSet.size);
+    if (completed.length < required) {
+      return res.status(403).json({
+        error: `Not eligible — at least ${EXAM_PASS_PCT}% of knowledge checks required (${completed.length}/${quizSet.size} completed, minimum ${required} required).`,
+      });
+    }
+
     try {
       await db.execute({
         sql: 'UPDATE users SET first_name = ?, last_name = ? WHERE id = ?',
@@ -949,53 +1343,32 @@ app.post(['/api/certification/claim', '/api/certification/issue'], requireAuth, 
       });
     } catch (e) {}
 
-    // Already claimed?
-    const existing = await db.execute({
-      sql: 'SELECT id, first_name, last_name, email, exam_score, status, claimed_at FROM badge_claims WHERE user_id = ? LIMIT 1',
-      args: [req.session.userId],
-    });
-    if (existing.rows.length > 0) {
-      const row = existing.rows[0];
-      return res.json({
-        alreadyClaimed: true,
-        firstName: row.first_name,
-        lastName: row.last_name,
-        email: row.email,
-        examScore: row.exam_score,
-        status: row.status,
-        claimedAt: row.claimed_at,
-      });
-    }
-
-    // Server-side eligibility — recomputed from progress table
-    const progressRes = await db.execute({
-      sql: 'SELECT COUNT(DISTINCT page_url) AS completed FROM progress WHERE user_id = ?',
-      args: [req.session.userId],
-    });
-    const completedCount = progressRes.rows[0] ? Number(progressRes.rows[0].completed) : 0;
-
-    let totalQuizPages = 40;
-    try {
-      const quizzesRaw = fs.readFileSync(path.join(__dirname, 'public', 'quizzes.json'), 'utf-8');
-      const quizzesObj = JSON.parse(quizzesRaw);
-      totalQuizPages = Object.keys(quizzesObj).length || 40;
-    } catch (e) {}
-
-    const requiredCompletions = Math.ceil(0.8 * totalQuizPages);
-    if (completedCount < requiredCompletions) {
-      return res.status(403).json({
-        error: `Not eligible — at least 80% of knowledge checks required (${completedCount}/${totalQuizPages} completed, minimum ${requiredCompletions} required).`
-      });
-    }
-
     const email = req.session.email;
-
-    await db.execute({
+    const examScore = exam.score;
+    const insertRes = await db.execute({
       sql: `INSERT INTO badge_claims (user_id, first_name, last_name, email, exam_score, status)
-            VALUES (?, ?, ?, ?, ?, 'pending')`,
+            VALUES (?, ?, ?, ?, ?, 'pending')
+            ON CONFLICT (user_id) DO NOTHING`,
       args: [req.session.userId, firstName, lastName, email, examScore],
     });
 
+    if (!insertRes.rowCount) {
+      const row = await getClaimForUser(req.session.userId);
+      if (row) {
+        return res.json({
+          alreadyClaimed: true,
+          firstName: row.first_name,
+          lastName: row.last_name,
+          email: row.email,
+          examScore: row.exam_score,
+          status: row.status,
+          claimedAt: row.claimed_at,
+        });
+      }
+      return res.status(500).json({ error: 'Failed to record badge claim' });
+    }
+
+    exam.consumed = true;
     console.log(`[badge] New candidate badge claim recorded: ${firstName} ${lastName} <${email}> (Score: ${examScore}%)`);
 
     res.json({
@@ -1009,16 +1382,14 @@ app.post(['/api/certification/claim', '/api/certification/issue'], requireAuth, 
     });
   } catch (err) {
     console.error('[badge] claim failed:', err.message);
-    res.status(500).json({ error: 'Failed to record badge claim', detail: err.message });
+    res.status(500).json({ error: 'Failed to record badge claim' });
   }
 });
 
 app.get('/api/admin/badge-claims', async (req, res) => {
   const secret = req.query.secret || req.headers['x-admin-secret'];
-  const validSecret = config.adminSecret;
-
-  if (secret !== validSecret && (!req.session || !req.session.userId)) {
-    return res.status(401).json({ error: 'Unauthorized. Provide ?secret=... or log in.' });
+  if (!secretsEqual(secret, config.adminSecret)) {
+    return res.status(401).json({ error: 'Unauthorized. Provide a valid admin secret.' });
   }
 
   try {
@@ -1030,9 +1401,12 @@ app.get('/api/admin/badge-claims', async (req, res) => {
 
     const format = String(req.query.format || '').toLowerCase();
     if (format === 'csv') {
+      const csvCell = (value) => `"${String(value == null ? '' : value).replace(/"/g, '""')}"`;
       let csv = 'ID,First Name,Last Name,Email,Exam Score,Status,Claimed Date\n';
       for (const r of out.rows) {
-        csv += `${r.id},"${r.first_name}","${r.last_name}","${r.email}","${r.exam_score}%","${r.status}","${r.claimed_at}"\n`;
+        csv += [r.id, r.first_name, r.last_name, r.email, `${r.exam_score}%`, r.status, r.claimed_at]
+          .map(csvCell)
+          .join(',') + '\n';
       }
       res.setHeader('Content-Type', 'text/csv');
       res.setHeader('Content-Disposition', 'attachment; filename="moe_badge_candidates.csv"');
@@ -1044,7 +1418,8 @@ app.get('/api/admin/badge-claims', async (req, res) => {
       claims: out.rows,
     });
   } catch (err) {
-    res.status(500).json({ error: 'Failed to fetch badge claims', detail: err.message });
+    console.error('[admin] badge-claims failed:', err.message);
+    res.status(500).json({ error: 'Failed to fetch badge claims' });
   }
 });
 
